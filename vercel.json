@@ -1,0 +1,27 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "npm --prefix extension ci",
+  "buildCommand": "npm run build:site",
+  "outputDirectory": "site/dist",
+  "headers": [
+    {
+      "source": "/downloads/helpex-chrome.zip",
+      "headers": [
+        {
+          "key": "Content-Disposition",
+          "value": "attachment; filename=\"helpex-chrome.zip\""
+        }
+      ]
+    },
+    {
+      "source": "/downloads/helpex-local-ai.zip",
+      "headers": [
+        {
+          "key": "Content-Disposition",
+          "value": "attachment; filename=\"helpex-local-ai.zip\""
+        }
+      ]
+    }
+  ]
+}

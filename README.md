@@ -48,11 +48,21 @@ For development, `npm run dev` rebuilds the bundle when source files change. Ref
 
 ## Beta download page
 
-After building the extension for the local backend, run these commands from the project root:
+To build the extension for the local backend and package the download site from the project root (cross-platform, Node.js 22.13+):
 
-```powershell
-pwsh -File site/build.ps1
+```shell
+npm --prefix extension ci
+npm run build:site
 python -m http.server 4173 --bind 127.0.0.1 --directory site/dist
 ```
 
-Open [http://127.0.0.1:4173](http://127.0.0.1:4173) with the server running. The generated site includes the Chrome extension ZIP and an optional ZIP with the local AI server.
+(On Windows PowerShell, `pwsh -File site/build.ps1` also builds `site/dist` once `extension/dist` has been built.)
+
+Open [http://127.0.0.1:4173](http://127.0.0.1:4173) with the server running. The generated site includes `helpex-chrome.zip` and an optional `helpex-local-ai.zip` with the local AI server.
+
+### Deploy the beta page on Vercel
+
+`vercel.json` is configured at the repository root so Vercel installs `extension/` dependencies, builds the extension and site (`npm run build:site`), and publishes `site/dist`.
+
+1. Push the repository to GitHub and import it in Vercel, leaving **Root Directory** at the repository root (`.`).
+2. Leave the build settings on their defaults from `vercel.json` (or run `npx vercel --prod` from the repository root).

@@ -1,0 +1,12 @@
+{
+  "name": "helpex",
+  "version": "0.2.0",
+  "private": true,
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "build:extension": "npm --prefix extension run build",
+    "build:site": "npm --prefix extension run build && node site/build.mjs"
+  }
+}
