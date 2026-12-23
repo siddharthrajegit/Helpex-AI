@@ -5,9 +5,10 @@ const maxFileSize = 10 * 1024 * 1024;
 async function inflateRaw(bytes) {
   const stream = new DecompressionStream("deflate-raw");
   const writer = stream.writable.getWriter();
-  writer.write(bytes);
-  writer.close();
-  return new Uint8Array(await new Response(stream.readable).arrayBuffer());
+  const outputPromise = new Response(stream.readable).arrayBuffer();
+  await writer.write(bytes);
+  await writer.close();
+  return new Uint8Array(await outputPromise);
 }
 
 async function readZipEntry(buffer, targetName) {
@@ -22,17 +23,21 @@ async function readZipEntry(buffer, targetName) {
   const decoder = new TextDecoder();
   for (let i = 0; i < total; i += 1) {
     if (view.getUint32(offset, true) !== 0x02014b50) break;
+    if (offset + 46 > buffer.byteLength) throw new Error("This DOCX file appears to be corrupted.");
     const method = view.getUint16(offset + 10, true);
     const compressedSize = view.getUint32(offset + 20, true);
     const nameLen = view.getUint16(offset + 28, true);
     const extraLen = view.getUint16(offset + 30, true);
     const commentLen = view.getUint16(offset + 32, true);
     const localOffset = view.getUint32(offset + 42, true);
+    if (offset + 46 + nameLen > buffer.byteLength) throw new Error("This DOCX file appears to be corrupted.");
     const name = decoder.decode(new Uint8Array(buffer, offset + 46, nameLen));
     if (name === targetName) {
+      if (localOffset + 30 > buffer.byteLength) throw new Error("This DOCX file appears to be corrupted.");
       const localNameLen = view.getUint16(localOffset + 26, true);
       const localExtraLen = view.getUint16(localOffset + 28, true);
       const start = localOffset + 30 + localNameLen + localExtraLen;
+      if (start + compressedSize > buffer.byteLength) throw new Error("This DOCX file appears to be corrupted.");
       const raw = new Uint8Array(buffer, start, compressedSize);
       if (method === 0) return decoder.decode(raw);
       if (method === 8) return decoder.decode(await inflateRaw(raw));

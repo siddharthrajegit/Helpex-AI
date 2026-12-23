@@ -128,6 +128,23 @@ export function parseMarkdownBlocks(text) {
   return blocks;
 }
 
+export function isNewerVersion(current, latest) {
+  const parse = (value) => String(value || "").trim().replace(/^v/i, "").split(".").map((part) => {
+    const n = Number.parseInt(part, 10);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  });
+  const a = parse(current);
+  const b = parse(latest);
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i += 1) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (bv > av) return true;
+    if (bv < av) return false;
+  }
+  return false;
+}
+
 export function extractDocxXmlText(xml) {
   const decode = (value) => value
     .replaceAll("&amp;", "&")

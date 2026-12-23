@@ -131,52 +131,62 @@
     return { scanId, fields, iframeCount, truncated: fields.length === 150, url: location.href };
   }
 
-  function fill({ scanId, answers }) {
+  async function fill({ scanId, answers }) {
     if (lastScan?.scanId !== scanId || location.href !== lastScan.url) throw new Error("The form changed. Scan it again before filling.");
-    return answers.map(({ id, value }) => {
+    const results = [];
+    for (const { id, value } of answers) {
       const entry = lastScan.nodes.get(id);
-      if (!entry) return { id, filled: false };
+      if (!entry) { results.push({ id, filled: false }); continue; }
       const { element, group, field, baseLabel } = entry;
-      if (typeof value !== "string" || !value.trim()) return { id, filled: false };
+      if (typeof value !== "string" || !value.trim()) { results.push({ id, filled: false }); continue; }
       if (field.inputType === "radio" && group) {
         const sought = value.trim().toLowerCase();
         const choice = group.find((radio) => {
           const text = Array.from(radio.labels || []).map((l) => l.innerText.trim()).join(" ");
           return [radio.value, text].some((candidate) => candidate.trim().toLowerCase() === sought);
         });
-        if (!choice || !eligible(choice)) return { id, filled: false };
+        if (!choice || !eligible(choice)) { results.push({ id, filled: false }); continue; }
         choice.click();
         choice.dispatchEvent(new Event("change", { bubbles: true }));
-        return { id, filled: choice.checked };
+        results.push({ id, filled: choice.checked });
+        continue;
       }
       if (!eligible(element) || labelFor(element) !== baseLabel || matchField(element, baseLabel) !== field.kind) {
-        return { id, filled: false };
+        results.push({ id, filled: false });
+        continue;
       }
       if (field.inputType === "checkbox") {
         const desired = /^(?:true|yes|1|checked|on)$/i.test(value.trim());
         const rejected = /^(?:false|no|0|unchecked|off)$/i.test(value.trim());
-        if (!desired && !rejected) return { id, filled: false };
+        if (!desired && !rejected) { results.push({ id, filled: false }); continue; }
         if (element.checked !== desired) element.click();
-        return { id, filled: element.checked === desired };
+        results.push({ id, filled: element.checked === desired });
+        continue;
       }
       if (field.inputType === "combobox") {
         element.click();
         const sought = value.trim().toLowerCase();
-        const options = Array.from(document.querySelectorAll("[role='option']"));
-        const option = options.find((opt) => opt.textContent?.trim().toLowerCase() === sought);
-        if (!option) return { id, filled: false };
+        let option;
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          const options = Array.from(document.querySelectorAll("[role='option']"));
+          option = options.find((opt) => opt.textContent?.trim().toLowerCase() === sought);
+          if (option || options.length) break;
+          await new Promise((resolve) => setTimeout(resolve, 60));
+        }
+        if (!option) { results.push({ id, filled: false }); continue; }
         option.click();
-        return { id, filled: true };
+        results.push({ id, filled: true });
+        continue;
       }
-      if (!lastScan.includeFilled && element.value) return { id, filled: false };
-      if (value.length > (element.maxLength >= 0 ? element.maxLength : 10000)) return { id, filled: false };
+      if (!lastScan.includeFilled && element.value) { results.push({ id, filled: false }); continue; }
+      if (value.length > (element.maxLength >= 0 ? element.maxLength : 10000)) { results.push({ id, filled: false }); continue; }
       let nextValue = value;
       if (element instanceof HTMLSelectElement) {
         const sought = value.trim().toLowerCase();
         const option = [...element.options].find((item) =>
           !item.matches(":disabled") && item.value && [item.value, item.label].some((text) => text.trim().toLowerCase() === sought),
         );
-        if (!option) return { id, filled: false };
+        if (!option) { results.push({ id, filled: false }); continue; }
         nextValue = option.value;
       }
       const prototype = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype :
@@ -184,8 +194,9 @@
       Object.getOwnPropertyDescriptor(prototype, "value").set.call(element, nextValue);
       element.dispatchEvent(new Event("input", { bubbles: true }));
       element.dispatchEvent(new Event("change", { bubbles: true }));
-      return { id, filled: element.isConnected && element.value === nextValue };
-    });
+      results.push({ id, filled: element.isConnected && element.value === nextValue });
+    }
+    return results;
   }
 
   function colors() {

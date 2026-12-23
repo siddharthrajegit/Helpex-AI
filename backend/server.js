@@ -292,7 +292,7 @@ export function createApp({
     if (request.method === "OPTIONS") return response.sendStatus(204);
     next();
   });
-  app.use("/api", express.json({ limit: "2mb" }));
+  app.use("/api", express.json({ limit: "3mb" }));
   app.use("/api/connection", (request, response, next) => applyRateLimit(authLimit, request, response, next));
 
   app.post("/api/connection/start", (request, response) => {

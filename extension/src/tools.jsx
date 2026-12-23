@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { apiOrigin, connectOAuth, defaultModel, request, requestStream, runPage, themeCommand } from "./assistant-api.js";
-import { contrastWarnings, parseMarkdownBlocks, profileValue, routeInstruction } from "./helpers.js";
+import { apiOrigin, checkForUpdate, connectOAuth, defaultModel, downloadUrl, request, requestStream, runPage, themeCommand } from "./assistant-api.js";
+import { contrastWarnings, isNewerVersion, parseMarkdownBlocks, profileValue, routeInstruction } from "./helpers.js";
 import { listDocuments } from "./library.js";
 
 function Title({ title, children }) {
@@ -140,7 +140,11 @@ export function Assistant({ connection, target, openTool, active }) {
 
   useEffect(() => {
     if (!active) return;
-    listDocuments().then((items) => setDocuments(items.sort((a, b) => b.importedAt - a.importedAt))).catch(() => {});
+    listDocuments().then((items) => {
+      const sorted = items.sort((a, b) => b.importedAt - a.importedAt);
+      setDocuments(sorted);
+      setSourceId((current) => (current.startsWith("doc:") && !sorted.some((doc) => doc.id === current.slice(4)) ? "page" : current));
+    }).catch(() => {});
   }, [active]);
 
   useEffect(() => {
@@ -461,6 +465,7 @@ export function ProfileForms({ connection, target, handoff }) {
         <div className="stack profile-import">
           <label>Active profile
             <select value={activeProfile.id} onChange={(event) => {
+              if (dirty && !window.confirm("Discard unsaved changes to this profile?")) return;
               const next = { ...store, activeId: event.target.value };
               persistStore(next).catch(() => {});
               setDirty(false);
@@ -671,7 +676,18 @@ export function AiSettings({ connection, save, ready }) {
   const [model, setModel] = useState(connection.model);
   const [models, setModels] = useState([]);
   const [filter, setFilter] = useState("");
+  const [updateInfo, setUpdateInfo] = useState(null);
+  const currentVersion = chrome.runtime.getManifest().version;
   useEffect(() => setModel(connection.model), [connection.model]);
+
+  function runUpdateCheck() {
+    run("Checking for updates…", async () => {
+      const info = await checkForUpdate(currentVersion);
+      const hasUpdate = isNewerVersion(info.currentVersion, info.latest);
+      setUpdateInfo({ ...info, hasUpdate });
+      return hasUpdate ? `Update available: v${info.latest}` : `You’re up to date (v${info.currentVersion}).`;
+    });
+  }
 
   function connect(method) {
     run("Connecting to OpenRouter…", async () => {
@@ -753,6 +769,21 @@ export function AiSettings({ connection, save, ready }) {
           <div className="inline-actions"><button className="button command" disabled={!ready || model.trim() === connection.model || Boolean(busy)}>Save model</button></div>
         </form>
         <p className="helper">HELPEX API · {apiOrigin}</p>
+      </div>
+      <div className="tool-card stack">
+        <h2>Updates</h2>
+        <p className="helper">Installed version: <strong>v{currentVersion}</strong>. Chrome blocks unpacked extensions from overwriting themselves, so updates download and unzip cleanly via the site or updater script, then reload with ↻ on <code>chrome://extensions</code>.</p>
+        <div className="inline-actions">
+          <button type="button" className="button secondary" disabled={Boolean(busy)} onClick={runUpdateCheck}>Check for updates</button>
+          <a className="button task" href={downloadUrl} target="_blank" rel="noopener noreferrer">Open downloads</a>
+        </div>
+        {updateInfo && (
+          <p className="helper">
+            {updateInfo.hasUpdate
+              ? <>New version <strong>v{updateInfo.latest}</strong> is available (installed: v{updateInfo.currentVersion}). Unzip over your HELPEX folder (or run <code>update.ps1</code> / <code>update.sh</code>), restart the local AI backend, and click ↻ on <code>chrome://extensions</code>.</>
+              : <>No newer version found (latest: v{updateInfo.latest}).</>}
+          </p>
+        )}
       </div>
     </div>
   </section>;

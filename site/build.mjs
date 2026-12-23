@@ -50,7 +50,20 @@ writeFileSync(path.join(outputDir, "index.html"), html, "utf8");
 for (const asset of ["styles.css", "site.js"]) {
   copyFileSync(path.join(siteDir, asset), path.join(outputDir, asset));
 }
+for (const script of ["update.ps1", "update.sh"]) {
+  copyFileSync(path.join(siteDir, script), path.join(downloadsDir, script));
+}
 copyFileSync(path.join(extensionDir, "icons", "helpex-128.png"), path.join(outputDir, "icon.png"));
+writeFileSync(
+  path.join(outputDir, "version.json"),
+  JSON.stringify({
+    version: String(manifest.version),
+    chromeVersion: String(manifest.minimum_chrome_version),
+    chromeZip: "./downloads/helpex-chrome.zip",
+    localAiZip: usesLocalBackend ? "./downloads/helpex-local-ai.zip" : null,
+  }, null, 2) + "\n",
+  "utf8",
+);
 
 const crc32Table = (() => {
   const table = new Uint32Array(256);
@@ -181,12 +194,18 @@ function writeZip(destinationPath, entries) {
 writeZip(path.join(downloadsDir, "helpex-chrome.zip"), collectFiles(extensionDir));
 
 if (usesLocalBackend) {
-  const backendFiles = ["package.json", "package-lock.json", "server.js", ".env.example"].map(
-    (fileName) => ({
-      fullPath: path.join(projectDir, "backend", fileName),
+  const backendFiles = [
+    ...["package.json", "package-lock.json", "server.js", ".env.example"].map(
+      (fileName) => ({
+        fullPath: path.join(projectDir, "backend", fileName),
+        archivePath: fileName,
+      }),
+    ),
+    ...["update.ps1", "update.sh"].map((fileName) => ({
+      fullPath: path.join(siteDir, fileName),
       archivePath: fileName,
-    }),
-  );
+    })),
+  ];
   writeZip(path.join(downloadsDir, "helpex-local-ai.zip"), backendFiles);
 }
 

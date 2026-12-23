@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "HELPEX",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Understand webpages, fill forms from your résumé, and personalize site colors.",
   "minimum_chrome_version": "136",
   "action": {

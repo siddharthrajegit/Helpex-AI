@@ -2,6 +2,25 @@ import { parseSseBuffer } from "./helpers.js";
 
 export const defaultModel = "openrouter/free";
 export const apiOrigin = __HELPEX_API__;
+export const updateUrl = __HELPEX_UPDATE_URL__;
+export const downloadUrl = __HELPEX_DOWNLOAD_URL__;
+
+export async function checkForUpdate(currentVersion) {
+  let response;
+  try {
+    response = await fetch(updateUrl, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch {
+    throw new Error("Could not reach the update source. Check your connection and try again.");
+  }
+  if (!response.ok) throw new Error(`Update check failed (HTTP ${response.status}).`);
+  const data = await response.json().catch(() => null);
+  const latest = typeof data?.version === "string" ? data.version.trim() : "";
+  if (!latest) throw new Error("Update info did not include a valid version.");
+  return { currentVersion, latest, downloadUrl };
+}
 
 export async function request(path, payload, token) {
   let response;

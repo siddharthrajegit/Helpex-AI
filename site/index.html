@@ -89,6 +89,13 @@ npm start</code></pre>
               <p>Keep that terminal running. In the HELPEX side panel, open <strong>AI settings</strong> and choose <strong>Connect OpenRouter</strong> or enter your OpenRouter API key. AI uses your account’s quota.</p>
               <a class="text-link" href="./downloads/helpex-local-ai.zip" download>Download the local AI server</a>
             </details>
+            <details class="ai-guide">
+              <summary>Update an existing installation</summary>
+              <p>Download the updater script for your OS, then run it pointing at this site URL and your unpacked HELPEX folder. Afterwards, click <strong>↻ Reload</strong> on <code>chrome://extensions</code>.</p>
+              <pre><code>pwsh -File update.ps1 -SiteUrl "https://YOUR-SITE" -ExtensionDir "C:\path\to\helpex" -BackendDir "C:\path\to\helpex-backend"</code></pre>
+              <pre><code>bash update.sh "https://YOUR-SITE" "/path/to/helpex" "/path/to/helpex-backend"</code></pre>
+              <p><a class="text-link" href="./downloads/update.ps1" download>Download update.ps1 (Windows)</a> · <a class="text-link" href="./downloads/update.sh" download>Download update.sh (macOS/Linux)</a></p>
+            </details>
           </div>
         </div>
       </section>

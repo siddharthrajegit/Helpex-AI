@@ -1,13 +1,45 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import zlib from "node:zlib";
+import { extractDocument } from "./documents.js";
 import {
   contrastWarnings,
   extractDocxXmlText,
+  isNewerVersion,
   parseMarkdownBlocks,
   parseSseBuffer,
   profileValue,
   routeInstruction,
 } from "./helpers.js";
+
+function makeZipBuffer(entryName, content) {
+  const nameBuf = Buffer.from(entryName, "utf8");
+  const raw = Buffer.from(content, "utf8");
+  const payload = zlib.deflateRawSync(raw);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt32LE(payload.length, 18);
+  local.writeUInt32LE(raw.length, 22);
+  local.writeUInt16LE(nameBuf.length, 26);
+
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(8, 10);
+  central.writeUInt32LE(payload.length, 20);
+  central.writeUInt32LE(raw.length, 24);
+  central.writeUInt16LE(nameBuf.length, 28);
+  central.writeUInt32LE(0, 42);
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(central.length + nameBuf.length, 12);
+  eocd.writeUInt32LE(local.length + nameBuf.length + payload.length, 16);
+
+  return Buffer.concat([local, nameBuf, payload, central, nameBuf, eocd]);
+}
 
 describe("extension helpers", () => {
   it("routes common user intents with regex fallback", () => {
@@ -74,5 +106,27 @@ describe("extension helpers", () => {
   it("extracts readable text and decodes XML entities from DOCX XML", () => {
     const xml = '<w:body><w:p><w:r><w:t>Hello &amp; welcome</w:t></w:r></w:p><w:p><w:r><w:t>Line 2 &lt;ok&gt;</w:t></w:r></w:p></w:body>';
     assert.equal(extractDocxXmlText(xml), "Hello & welcome\n\nLine 2 <ok>");
+  });
+
+  it("compares semver strings accurately for update checks", () => {
+    assert.equal(isNewerVersion("0.2.0", "0.3.0"), true);
+    assert.equal(isNewerVersion("0.2.0", "v0.10.0"), true);
+    assert.equal(isNewerVersion("0.3.0", "0.3.0"), false);
+    assert.equal(isNewerVersion("0.3.1", "0.3.0"), false);
+    assert.equal(isNewerVersion("1.0", "1.0.1"), true);
+  });
+
+  it("extracts text from a real deflated DOCX ZIP archive", async () => {
+    const xml = '<w:document><w:body><w:p><w:r><w:t>Resume PDF &amp; DOCX</w:t></w:r></w:p></w:body></w:document>';
+    const bytes = makeZipBuffer("word/document.xml", xml);
+    const fakeFile = {
+      name: "resume.docx",
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      size: bytes.byteLength,
+      arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+    };
+    const result = await extractDocument(fakeFile);
+    assert.equal(result.kind, "docx");
+    assert.equal(result.text, "Resume PDF & DOCX");
   });
 });
