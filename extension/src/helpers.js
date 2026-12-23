@@ -1,11 +1,30 @@
 export function routeInstruction(text, hasPage) {
-  if (/^\s*(?:please\s+)?(?:fill|complete|scan|autofill|draft)\b.*\b(?:form|application|fields?|answers?)\b/i.test(text)) return "forms";
+  if (/\b(?:which|best|suggest|recommend|compare)\b.*\b(?:resumes?|cvs?)\b/i.test(text)) return "compare";
+  if (/\bresearch\b.*\b(?:company|employer|organization|org|startup|firm|role)\b/i.test(text)) return "research";
+  if (/^\s*(?:please\s+)?(?:fill|complete|scan|autofill|draft)\b.*\b(?:form|application|fields?|answers?)\b/i.test(text) ||
+      /\b(?:fill|complete|autofill)\b.*\b(?:form|application)\b/i.test(text)) return "forms";
   if (/^\s*(?:please\s+)?(?:make|turn|switch|change|use|apply|customize|set|dim|brighten)\b.*\b(?:dark|light|theme|palette|colors?|colours?|contrast|background|sidebar|eyes|readable|night)\b/i.test(text)) return "themes";
   if (/^\s*(?:please\s+)?summari[sz]e\b/i.test(text)) return "summarize";
   if (/^\s*(?:please\s+)?explain\b/i.test(text)) return "explain";
   if (/^\s*(?:please\s+)?translate\b/i.test(text)) return "translate";
   if (/^\s*(?:please\s+)?(?:extract|list|find)\b/i.test(text)) return "extract";
   return hasPage ? "ask" : "chat";
+}
+
+const sensitiveFilenamePattern = /(?:^|[^a-z0-9])(?:aadhaa?r|uidai|pan[\s_-]?card|passport|voter[\s_-]?id|driver.?s?[\s_-]?licen[sc]e|driving[\s_-]?licen[sc]e|ssn|social[\s_-]?security|bank[\s_-]?statement|credit[\s_-]?card|debit[\s_-]?card|tax[\s_-]?return|form[\s_-]?16|w-?2)(?=$|[^a-z0-9])/i;
+const sensitiveTextPattern = /\b(?:unique identification authority of india|uidai|income tax department|permanent account number|passport\s*(?:no|number)|social security\s*(?:no|number)|routing number|ifsc\s*code|cvv\b|cvc\b)\b/i;
+
+// Returns a short reason string if a document looks like a sensitive ID/financial doc, or null.
+export function detectSensitiveDocument(text = "", name = "") {
+  if (sensitiveFilenamePattern.test(name)) return "Looks like an ID or financial document (by filename).";
+  if (sensitiveTextPattern.test(text)) return "Contains government ID or banking identifiers.";
+  if (/\baadhaa?r\b/i.test(text) && /\b\d{4}\s?\d{4}\s?\d{4}\b/.test(text)) return "Contains an Aadhaar number.";
+  if (/\bpan\b/i.test(text) && /\b[A-Z]{5}\d{4}[A-Z]\b/.test(text)) return "Contains a PAN number.";
+  return null;
+}
+
+export function isSensitiveFilename(name = "") {
+  return sensitiveFilenamePattern.test(name);
 }
 
 function luminance(hex) {

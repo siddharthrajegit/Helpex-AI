@@ -284,6 +284,12 @@ h2 + .task-buttons, .inline-actions { margin-top: 14px; }
 .doc-editor { padding: 18px 24px; }
 .doc-editor input, .doc-editor textarea { width: 100%; padding: 8px 10px; font: inherit; border: 1px solid #cad9ce; border-radius: 8px; background: #fcfdfb; color: #213b34; }
 .overwrite-toggle { margin-top: 10px; }
+.context-box { margin: 12px 0; }
+.context-box .inline-actions { flex-wrap: nowrap; }
+.context-box .inline-actions .button { flex: none; }
+.reply-actions { margin-top: 10px; }
+.reply-use { min-height: 32px; padding: 4px 10px; font-size: 12px; }
+.verify-warn { color: #842e26; font-weight: 600; }
 .swatch-picker { display: grid; gap: 3px; font-size: 11px; color: #40594f; cursor: pointer; }
 .swatch-picker input[type="color"] { width: 100%; height: 34px; padding: 0; border: 1px solid var(--border); border-radius: 5px; background: transparent; cursor: pointer; }
 .palette { padding: 12px; border: 1px solid var(--border); border-radius: 10px; }

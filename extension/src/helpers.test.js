@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import zlib from "node:zlib";
 import { extractDocument } from "./documents.js";
+import { makeCss, validTheme } from "../public/theme.js";
 import {
   contrastWarnings,
+  detectSensitiveDocument,
   extractDocxXmlText,
   isNewerVersion,
+  isSensitiveFilename,
   parseMarkdownBlocks,
   parseSseBuffer,
   profileValue,
@@ -48,6 +51,18 @@ describe("extension helpers", () => {
     assert.equal(routeInstruction("Make this site easier on my eyes", true), "themes");
     assert.equal(routeInstruction("What is the price?", true), "ask");
     assert.equal(routeInstruction("What is TCP?", false), "chat");
+    assert.equal(routeInstruction("Which resume should I upload for this job?", true), "compare");
+    assert.equal(routeInstruction("Research this company before applying", true), "research");
+  });
+
+  it("detects sensitive ID and financial documents without flagging normal resumes", () => {
+    assert.ok(isSensitiveFilename("aadhaar_card.pdf"));
+    assert.ok(isSensitiveFilename("my-pan-card.pdf"));
+    assert.equal(isSensitiveFilename("software_engineer_resume.pdf"), false);
+    assert.equal(isSensitiveFilename("company_resume.pdf"), false);
+    assert.ok(detectSensitiveDocument("Unique Identification Authority of India 1234 5678 9012", "scan.pdf"));
+    assert.ok(detectSensitiveDocument("PAN: ABCDE1234F", "doc.pdf"));
+    assert.equal(detectSensitiveDocument("Ada Lovelace | ada@example.com | +91 9876543210 | React, Node.js | Built distributed systems", "resume.pdf"), null);
   });
 
   it("checks WCAG contrast ratios for themes", () => {
@@ -57,6 +72,17 @@ describe("extension helpers", () => {
     );
     const bad = contrastWarnings({ background: "#777777", surface: "#707070", text: "#888888", link: "#999999", border: "#666666" });
     assert.equal(bad.length, 4);
+  });
+
+  it("validates and builds CSS for both palette and smart-invert themes", () => {
+    const palette = { background: "#0d1117", surface: "#161b22", text: "#e6edf3", link: "#79c0ff", border: "#30363d" };
+    assert.equal(validTheme(palette), true);
+    assert.equal(validTheme({ ...palette, invert: true }), true);
+    assert.equal(validTheme({ ...palette, invert: "yes" }), false);
+    assert.match(makeCss(palette), /background: #0d1117/);
+    const invertCss = makeCss({ ...palette, invert: true });
+    assert.match(invertCss, /invert\(1\) hue-rotate\(180deg\)/);
+    assert.match(invertCss, /img, video, canvas/);
   });
 
   it("maps profile fields including split first and last names", () => {

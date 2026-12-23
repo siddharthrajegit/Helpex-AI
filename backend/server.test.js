@@ -156,10 +156,133 @@ describe("HELPEX backend", () => {
       text: "Job form",
       profile: { skills: "React, Node" },
       fields: [{ id: "1", label: "Why us?" }],
+      verify: false,
     }, { token });
     assert.equal(res.status, 200);
     assert.deepEqual(res.body.answers, [{ id: "1", value: "Valid answer" }]);
+    assert.equal(res.body.verified, false);
     assert.equal(calls[0].body.provider.zdr, true);
+  });
+
+  it("runs bounded Draft -> Verify pipeline and falls back cleanly when verification fails", async () => {
+    const token = await getToken();
+    calls = [];
+    let count = 0;
+    responder = () => {
+      count += 1;
+      if (count === 1) {
+        return jsonResponse({ choices: [{ message: { content: JSON.stringify({ answers: [{ id: "1", value: "I led React teams." }] }) }, finish_reason: "stop" }] });
+      }
+      return jsonResponse({ choices: [{ message: { content: JSON.stringify({ checks: [{ id: "1", supported: false, note: "Leadership not in profile" }] }) }, finish_reason: "stop" }] });
+    };
+    const verified = await post("/api/ai/forms", {
+      text: "Job form",
+      context: "Company builds React tools",
+      profile: { skills: "React" },
+      fields: [{ id: "1", label: "Why us?" }],
+    }, { token });
+    assert.equal(verified.status, 200);
+    assert.equal(verified.body.verified, true);
+    assert.equal(verified.body.answers[0].supported, false);
+    assert.equal(verified.body.answers[0].note, "Leadership not in profile");
+    assert.equal(calls.length, 2);
+
+    count = 0;
+    responder = () => {
+      count += 1;
+      if (count === 1) {
+        return jsonResponse({ choices: [{ message: { content: JSON.stringify({ answers: [{ id: "1", value: "React fit." }] }) }, finish_reason: "stop" }] });
+      }
+      return jsonResponse({ choices: [{ message: { content: "bad json" }, finish_reason: "stop" }] });
+    };
+    const fallback = await post("/api/ai/forms", {
+      text: "Job form",
+      profile: { skills: "React" },
+      fields: [{ id: "1", label: "Why us?" }],
+    }, { token });
+    assert.equal(fallback.status, 200);
+    assert.equal(fallback.body.verified, false);
+    assert.equal(fallback.body.answers[0].value, "React fit.");
+  });
+
+  it("maps unmatched form fields via /api/ai/forms/map and filters to valid IDs", async () => {
+    const token = await getToken();
+    calls = [];
+    responder = () => jsonResponse({
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            mappings: [
+              { id: "1", kind: "linkedin" },
+              { id: "2", kind: "draft" },
+              { id: "99", kind: "skip" },
+            ],
+          }),
+        },
+        finish_reason: "stop",
+      }],
+    });
+    const res = await post("/api/ai/forms/map", {
+      fields: [
+        { id: "1", label: "Profile URL", inputType: "url" },
+        { id: "2", label: "Share your biggest win", inputType: "textarea" },
+      ],
+    }, { token });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body.mappings, [{ id: "1", kind: "linkedin" }, { id: "2", kind: "draft" }]);
+    assert.equal(calls[0].body.provider.zdr, true);
+  });
+
+  it("supports live company research via OpenRouter web plugin and Tavily", async () => {
+    const token = await getToken();
+    calls = [];
+    responder = () => jsonResponse({ choices: [{ message: { content: "Acme builds developer tools." }, finish_reason: "stop" }] });
+    const pluginRes = await post("/api/ai/research", { query: "Acme Corp", pageTitle: "Careers at Acme" }, { token });
+    assert.equal(pluginRes.status, 200);
+    assert.equal(pluginRes.body.text, "Acme builds developer tools.");
+    assert.deepEqual(calls[0].body.plugins, [{ id: "web", max_results: 5 }]);
+
+    const tavilyApp = createApp({
+      secret,
+      allowedIds: [extId],
+      production: true,
+      tavilyKey: "tvly-test",
+      searchFetch: async () => jsonResponse({ results: [{ title: "Acme", url: "https://acme.test", content: "Dev tools" }] }),
+      providerFetch: async (url, init) => {
+        if (url.endsWith("/key")) return jsonResponse({ data: { label: "HELPEX" } });
+        calls.push({ url, body: init?.body ? JSON.parse(init.body) : undefined });
+        return jsonResponse({ choices: [{ message: { content: "Brief from Tavily." }, finish_reason: "stop" }] });
+      },
+    });
+    const tavilyServer = tavilyApp.listen(0, "127.0.0.1");
+    await new Promise((resolve) => tavilyServer.once("listening", resolve));
+    const tavilyBase = `http://127.0.0.1:${tavilyServer.address().port}`;
+    try {
+      const auth = await fetch(`${tavilyBase}/api/connection/key`, {
+        method: "POST",
+        headers: { Origin: origin, "Content-Type": "application/json" },
+        body: JSON.stringify({ key: validKey }),
+      }).then((r) => r.json());
+      const res = await fetch(`${tavilyBase}/api/ai/research`, {
+        method: "POST",
+        headers: { Origin: origin, Authorization: `Bearer ${auth.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ query: "Acme Corp" }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.text, "Brief from Tavily.");
+      assert.deepEqual(body.sources, [{ title: "Acme", url: "https://acme.test" }]);
+    } finally {
+      await new Promise((resolve) => tavilyServer.close(resolve));
+    }
+  });
+
+  it("supports compare task on /api/ai/web", async () => {
+    const token = await getToken();
+    responder = () => jsonResponse({ choices: [{ message: { content: "Use Frontend Resume." }, finish_reason: "stop" }] });
+    const res = await post("/api/ai/web", { task: "compare", text: "Job + Resume A + Resume B", prompt: "Best fit?" }, { token });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.text, "Use Frontend Resume.");
   });
 
   it("validates theme hex output, reports contrast warnings, and rejects malformed model JSON with 502", async () => {

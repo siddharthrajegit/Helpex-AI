@@ -25,10 +25,19 @@
       element.placeholder || element.name || element.id).trim().replace(/\s+/g, " ").slice(0, 200);
   }
 
-  function matchField(element, label) {
+  function descriptorFor(element, label) {
     const autocomplete = (element.autocomplete || "").split(/\s+/).at(-1);
-    const descriptor = [label, element.name, element.id, autocomplete].join(" ").replace(/[_-]+/g, " ");
-    if (!label || sensitive.test(descriptor) || /^(?:cc-|one-time-code|current-password|new-password|bday)/.test(autocomplete)) return null;
+    return { autocomplete, descriptor: [label, element.name, element.id, autocomplete].join(" ").replace(/[_-]+/g, " ") };
+  }
+
+  function isSensitive(element, label) {
+    const { autocomplete, descriptor } = descriptorFor(element, label);
+    return !label || sensitive.test(descriptor) || /^(?:cc-|one-time-code|current-password|new-password|bday)/.test(autocomplete);
+  }
+
+  function matchField(element, label) {
+    if (isSensitive(element, label)) return null;
+    const { autocomplete, descriptor } = descriptorFor(element, label);
     if (fieldsByAutocomplete[autocomplete]) return fieldsByAutocomplete[autocomplete];
     if (element.type === "email" || /\be ?mail\b/i.test(descriptor)) return "email";
     if (element.type === "tel" || /\b(?:phone|mobile|telephone)\b/i.test(descriptor)) return "phone";
@@ -106,22 +115,26 @@
         if (!includeFilled && group.some((radio) => radio.checked)) continue;
         seenRadios.add(groupName);
         const label = labelFor(element);
-        const kind = matchField(element, label);
-        if (!kind) continue;
+        if (isSensitive(element, label)) continue;
+        const kind = matchField(element, label) || "unknown";
         const id = String(fields.length + 1);
         const optionLabels = group.map((radio) => Array.from(radio.labels || []).map((l) => l.innerText.trim()).join(" ") || radio.value).filter(Boolean);
-        const field = { id, kind, label: optionLabels.length ? `${label} (${optionLabels.join(" / ")})` : label, inputType: "radio", maxLength: 200 };
+        const field = { id, kind, label: optionLabels.length ? `${label} (${optionLabels.join(" / ")})` : label, inputType: "radio", maxLength: 200, ...(optionLabels.length && { options: optionLabels.slice(0, 20) }) };
         nodes.set(id, { element, group, field, baseLabel: label });
         fields.push(field);
       } else {
         const filled = element.type === "checkbox" ? element.checked : isCombobox(element) ? Boolean(element.textContent?.trim() && element.getAttribute("aria-placeholder") !== element.textContent.trim()) : Boolean(element.value);
         if (!includeFilled && filled) continue;
         const label = labelFor(element);
-        const kind = matchField(element, label);
-        if (!kind || (kind === "draft" && element instanceof HTMLSelectElement)) continue;
+        if (isSensitive(element, label)) continue;
+        const kind = matchField(element, label) || "unknown";
+        if (kind === "draft" && element instanceof HTMLSelectElement) continue;
         const id = String(fields.length + 1);
         const inputType = isCombobox(element) ? "combobox" : (element.type || element.tagName.toLowerCase());
-        const field = { id, kind, label, inputType, maxLength: element.maxLength >= 0 ? element.maxLength : 10000 };
+        const options = element instanceof HTMLSelectElement
+          ? [...element.options].filter((item) => !item.matches(":disabled") && item.value).map((item) => item.label.trim()).filter(Boolean).slice(0, 20)
+          : undefined;
+        const field = { id, kind, label, inputType, maxLength: element.maxLength >= 0 ? element.maxLength : 10000, ...(options?.length && { options }) };
         nodes.set(id, { element, field, baseLabel: label });
         fields.push(field);
       }
@@ -151,7 +164,8 @@
         results.push({ id, filled: choice.checked });
         continue;
       }
-      if (!eligible(element) || labelFor(element) !== baseLabel || matchField(element, baseLabel) !== field.kind) {
+      if (!eligible(element) || labelFor(element) !== baseLabel || isSensitive(element, baseLabel) ||
+          (field.kind !== "unknown" && matchField(element, baseLabel) !== field.kind)) {
         results.push({ id, filled: false });
         continue;
       }

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { deleteDocument, listDocuments, saveDocument, updateDocument } from "./library.js";
 import { extractDocument } from "./documents.js";
+import { detectSensitiveDocument, isSensitiveFilename } from "./helpers.js";
 import { Assistant, ProfileForms, SiteThemes, AiSettings } from "./tools.jsx";
 import { defaultModel, getTarget, request } from "./assistant-api.js";
 import "./styles.css";
@@ -61,6 +62,9 @@ function DocumentLibrary({ connection }) {
     setPendingOcr(null);
     setProgress("Reading document…");
     try {
+      if (isSensitiveFilename(file.name)) {
+        throw new Error("Blocked: HELPEX does not import sensitive ID or financial documents (such as Aadhaar, PAN, passport, or bank statements).");
+      }
       const { text, pageCount, kind } = await extractDocument(file, (page, total) => {
         setProgress(total > 1 ? `Reading page ${page} of ${total}…` : "Reading document…");
       });
@@ -70,6 +74,10 @@ function DocumentLibrary({ connection }) {
           throw new Error("This PDF has no selectable text. Use OCR with a vision model below, or choose a text-based file.");
         }
         throw new Error("This file contains no readable text.");
+      }
+      const sensitiveReason = detectSensitiveDocument(text, file.name);
+      if (sensitiveReason) {
+        throw new Error(`Blocked: ${sensitiveReason} HELPEX does not store or send sensitive ID or financial documents.`);
       }
       const document = {
         id: crypto.randomUUID(),
@@ -97,6 +105,11 @@ function DocumentLibrary({ connection }) {
 
   async function runOcr() {
     if (!pendingOcr || busy.current) return;
+    if (isSensitiveFilename(pendingOcr.name)) {
+      setPendingOcr(null);
+      setNotice({ error: true, text: "Blocked: HELPEX does not run OCR on sensitive ID or financial documents." });
+      return;
+    }
     if (!connection.token) {
       setNotice({ error: true, text: "Connect OpenRouter in AI settings and pick a vision-capable model first." });
       return;
@@ -111,6 +124,11 @@ function DocumentLibrary({ connection }) {
       setProgress(`Transcribing ${ocrPageCount} page(s) with AI…`);
       const result = await request("ai/ocr", { images, model: connection.model }, connection.token);
       if (!result.text.trim()) throw new Error("OCR returned no readable text.");
+      const sensitiveReason = detectSensitiveDocument(result.text, pendingOcr.name);
+      if (sensitiveReason) {
+        setPendingOcr(null);
+        throw new Error(`Blocked: ${sensitiveReason} OCR text was not saved.`);
+      }
       const doc = {
         id: crypto.randomUUID(),
         name: pendingOcr.name,
