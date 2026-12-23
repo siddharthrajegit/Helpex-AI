@@ -1,16 +1,23 @@
 (() => {
   if (globalThis.helpexPage) return;
-  const limit = 50000;
+  const limit = 200000;
   const ignored = "script, style, noscript, template, nav, footer, [hidden], [aria-hidden='true'], input, textarea, select, button, [contenteditable]";
   const sensitive = /pass(?:word|code)|\botp\b|one.time|captcha|verification code|social security|\bssn\b|government id|passport|aadhar|aadhaar|pan number|driver.?s licen[sc]e|bank|routing number|credit card|debit card|\bcvv\b|\bcvc\b|card number|tax id|date of birth|\bdob\b|security code|pin code/i;
   const fieldsByAutocomplete = {
     name: "name", "given-name": "firstName", "family-name": "lastName", email: "email", tel: "phone",
-    url: "website", "address-level2": "location",
+    url: "website", "address-level2": "location", "address-level1": "state",
+    "postal-code": "zip", "country-name": "country", country: "country", organization: "company",
+    "organization-title": "role",
   };
-  const textTypes = new Set(["text", "email", "tel", "url", "search"]);
+  const textTypes = new Set(["text", "email", "tel", "url", "search", "date", "number"]);
   let lastScan;
 
   function labelFor(element) {
+    if (element.type === "radio" || element.type === "checkbox") {
+      const fieldset = element.closest("fieldset");
+      const legend = fieldset?.querySelector("legend")?.innerText?.trim();
+      if (element.type === "radio" && legend) return legend.replace(/\s+/g, " ").slice(0, 200);
+    }
     const ids = (element.getAttribute("aria-labelledby") || "").split(/\s+/);
     const ariaLabel = ids.map((id) => document.getElementById(id)?.textContent || "").join(" ").trim();
     return (ariaLabel || element.getAttribute("aria-label") ||
@@ -31,17 +38,36 @@
     if (/\blinked\s?in\b/i.test(descriptor)) return "linkedin";
     if (/\bgit\s?hub\b/i.test(descriptor)) return "github";
     if (/\b(?:portfolio|personal website|website)\b/i.test(descriptor) || element.type === "url") return "website";
+    if (/\b(?:zip|postal)\s*(?:code)?\b/i.test(descriptor)) return "zip";
+    if (/\b(?:state|province|region)\b/i.test(descriptor)) return "state";
+    if (/\bcountry\b/i.test(descriptor)) return "country";
     if (/\b(?:location|city)\b/i.test(label)) return "location";
+    if (/\b(?:university|college|school|institution)\b/i.test(descriptor)) return "university";
+    if (/\b(?:degree|major|field of study|qualification)\b/i.test(descriptor)) return "degree";
+    if (/\b(?:current company|company|employer|organization)\b/i.test(descriptor)) return "company";
+    if (/\b(?:job title|current title|role|position)\b/i.test(descriptor)) return "role";
+    if (/\byears?\s+(?:of\s+)?experience\b/i.test(descriptor)) return "yearsExperience";
     if (/^(?:key |technical )?skills\s*[:*]?$/i.test(label)) return "skills";
     if (/^education\s*[:*]?$/i.test(label)) return "education";
     if (/^(?:work |professional )?experience\s*[:*]?$/i.test(label)) return "experience";
     if (/^projects\s*[:*]?$/i.test(label)) return "projects";
+    if (element.type === "checkbox" || element.type === "radio") return "draft";
+    if (element.type === "date") return "draft";
     return /\?|\b(?:describe|why|explain|tell us|cover letter|motivation|comments|additional information)\b/i.test(label) ? "draft" : null;
   }
 
+  function isCombobox(element) {
+    return element.getAttribute?.("role") === "combobox" &&
+      !(element instanceof HTMLInputElement || element instanceof HTMLSelectElement);
+  }
+
   function eligible(element) {
+    const supportedControl = element instanceof HTMLTextAreaElement ||
+      (element instanceof HTMLSelectElement && !element.multiple) ||
+      (element instanceof HTMLInputElement && (textTypes.has(element.type) || element.type === "radio" || element.type === "checkbox")) ||
+      isCombobox(element);
     return element.isConnected && !element.matches(":disabled, [readonly], [aria-disabled='true']") &&
-      (element instanceof HTMLTextAreaElement || (element instanceof HTMLSelectElement && !element.multiple) || textTypes.has(element.type)) &&
+      supportedControl &&
       !element.closest("[hidden], [inert], [aria-hidden='true']") &&
       element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
   }
@@ -56,23 +82,53 @@
     return { text: text.slice(0, limit), truncated: text.length > limit, selection: selection.slice(0, 8000), title: document.title.slice(0, 500), url: location.href };
   }
 
-  function scan() {
+  function scan(options = {}) {
+    const includeFilled = Boolean(options?.includeFilled);
     const scanId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
     const fields = [];
     const nodes = new Map();
-    for (const element of document.querySelectorAll("input, textarea, select")) {
-      if (!eligible(element) || element.value) continue;
-      const label = labelFor(element);
-      const kind = matchField(element, label);
-      if (!kind || (kind === "draft" && element instanceof HTMLSelectElement)) continue;
-      const id = String(fields.length + 1);
-      const field = { id, kind, label, maxLength: element.maxLength >= 0 ? element.maxLength : 10000 };
-      nodes.set(id, { element, field });
-      fields.push(field);
-      if (fields.length === 80) break;
+    const seenRadios = new Set();
+    let iframeCount = 0;
+    for (const frame of document.querySelectorAll("iframe")) {
+      try {
+        if (!frame.contentDocument) iframeCount += 1;
+      } catch {
+        iframeCount += 1;
+      }
     }
-    lastScan = { scanId, nodes, url: location.href };
-    return { scanId, fields, url: location.href };
+    const candidates = document.querySelectorAll("input, textarea, select, [role='combobox']");
+    for (const element of candidates) {
+      if (!eligible(element)) continue;
+      if (element.type === "radio") {
+        const groupName = element.name;
+        if (!groupName || seenRadios.has(groupName)) continue;
+        const group = Array.from(document.querySelectorAll(`input[type="radio"]`)).filter((radio) => radio.name === groupName && eligible(radio));
+        if (!includeFilled && group.some((radio) => radio.checked)) continue;
+        seenRadios.add(groupName);
+        const label = labelFor(element);
+        const kind = matchField(element, label);
+        if (!kind) continue;
+        const id = String(fields.length + 1);
+        const optionLabels = group.map((radio) => Array.from(radio.labels || []).map((l) => l.innerText.trim()).join(" ") || radio.value).filter(Boolean);
+        const field = { id, kind, label: optionLabels.length ? `${label} (${optionLabels.join(" / ")})` : label, inputType: "radio", maxLength: 200 };
+        nodes.set(id, { element, group, field, baseLabel: label });
+        fields.push(field);
+      } else {
+        const filled = element.type === "checkbox" ? element.checked : isCombobox(element) ? Boolean(element.textContent?.trim() && element.getAttribute("aria-placeholder") !== element.textContent.trim()) : Boolean(element.value);
+        if (!includeFilled && filled) continue;
+        const label = labelFor(element);
+        const kind = matchField(element, label);
+        if (!kind || (kind === "draft" && element instanceof HTMLSelectElement)) continue;
+        const id = String(fields.length + 1);
+        const inputType = isCombobox(element) ? "combobox" : (element.type || element.tagName.toLowerCase());
+        const field = { id, kind, label, inputType, maxLength: element.maxLength >= 0 ? element.maxLength : 10000 };
+        nodes.set(id, { element, field, baseLabel: label });
+        fields.push(field);
+      }
+      if (fields.length === 150) break;
+    }
+    lastScan = { scanId, nodes, url: location.href, includeFilled };
+    return { scanId, fields, iframeCount, truncated: fields.length === 150, url: location.href };
   }
 
   function fill({ scanId, answers }) {
@@ -80,10 +136,40 @@
     return answers.map(({ id, value }) => {
       const entry = lastScan.nodes.get(id);
       if (!entry) return { id, filled: false };
-      const { element, field } = entry;
-      if (!eligible(element) || element.value || labelFor(element) !== field.label ||
-        matchField(element, field.label) !== field.kind || typeof value !== "string" ||
-        !value.trim() || value.length > (element.maxLength >= 0 ? element.maxLength : 10000)) return { id, filled: false };
+      const { element, group, field, baseLabel } = entry;
+      if (typeof value !== "string" || !value.trim()) return { id, filled: false };
+      if (field.inputType === "radio" && group) {
+        const sought = value.trim().toLowerCase();
+        const choice = group.find((radio) => {
+          const text = Array.from(radio.labels || []).map((l) => l.innerText.trim()).join(" ");
+          return [radio.value, text].some((candidate) => candidate.trim().toLowerCase() === sought);
+        });
+        if (!choice || !eligible(choice)) return { id, filled: false };
+        choice.click();
+        choice.dispatchEvent(new Event("change", { bubbles: true }));
+        return { id, filled: choice.checked };
+      }
+      if (!eligible(element) || labelFor(element) !== baseLabel || matchField(element, baseLabel) !== field.kind) {
+        return { id, filled: false };
+      }
+      if (field.inputType === "checkbox") {
+        const desired = /^(?:true|yes|1|checked|on)$/i.test(value.trim());
+        const rejected = /^(?:false|no|0|unchecked|off)$/i.test(value.trim());
+        if (!desired && !rejected) return { id, filled: false };
+        if (element.checked !== desired) element.click();
+        return { id, filled: element.checked === desired };
+      }
+      if (field.inputType === "combobox") {
+        element.click();
+        const sought = value.trim().toLowerCase();
+        const options = Array.from(document.querySelectorAll("[role='option']"));
+        const option = options.find((opt) => opt.textContent?.trim().toLowerCase() === sought);
+        if (!option) return { id, filled: false };
+        option.click();
+        return { id, filled: true };
+      }
+      if (!lastScan.includeFilled && element.value) return { id, filled: false };
+      if (value.length > (element.maxLength >= 0 ? element.maxLength : 10000)) return { id, filled: false };
       let nextValue = value;
       if (element instanceof HTMLSelectElement) {
         const sought = value.trim().toLowerCase();

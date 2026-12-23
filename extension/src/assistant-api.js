@@ -1,3 +1,5 @@
+import { parseSseBuffer } from "./helpers.js";
+
 export const defaultModel = "openrouter/free";
 export const apiOrigin = __HELPEX_API__;
 
@@ -19,6 +21,50 @@ export async function request(path, payload, token) {
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) throw new Error(data?.error || "The AI backend returned an unreadable response.");
   return data;
+}
+
+export async function requestStream(path, payload, token, onDelta) {
+  let response;
+  try {
+    response = await fetch(apiOrigin + "/api/" + path, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        ...(token && { Authorization: "Bearer " + token }),
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(230000),
+    });
+  } catch {
+    throw new Error("HELPEX could not reach its AI backend. Check that it’s running and try again.");
+  }
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw new Error(data?.error || "The AI backend returned an unreadable response.");
+  }
+  if (!response.body) throw new Error("The AI backend returned an empty stream.");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let fullText = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parsed = parseSseBuffer(buffer);
+    buffer = parsed.rest;
+    for (const item of parsed.events) {
+      if (item.event === "delta" && typeof item.data?.text === "string") {
+        fullText += item.data.text;
+        onDelta?.(fullText);
+      } else if (item.event === "error") {
+        throw new Error(item.data?.error || "The stream ended with an error.");
+      }
+    }
+  }
+  if (!fullText.trim()) throw new Error("The model returned an empty answer. Try another model.");
+  return { text: fullText };
 }
 
 export async function connectOAuth() {

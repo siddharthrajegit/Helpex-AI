@@ -49,3 +49,39 @@ export async function extractPdf(file, onProgress) {
     await task.destroy();
   }
 }
+
+export async function renderPdfImages(file, maxPages = 5) {
+  if (!file.size || file.size > maxFileSize) {
+    throw new Error("Choose a PDF between 1 byte and 10 MB.");
+  }
+  const task = getDocument({
+    data: new Uint8Array(await file.arrayBuffer()),
+    cMapUrl: new URL("cmaps/", pdfResources).href,
+    standardFontDataUrl: new URL("standard_fonts/", pdfResources).href,
+    isEvalSupported: false,
+    useWasm: false,
+  });
+  try {
+    const pdf = await task.promise;
+    const count = Math.min(pdf.numPages, maxPages);
+    const images = [];
+    for (let number = 1; number <= count; number += 1) {
+      const page = await pdf.getPage(number);
+      try {
+        const base = page.getViewport({ scale: 1 });
+        const scale = Math.min(1.5, 1100 / Math.max(base.width, base.height));
+        const viewport = page.getViewport({ scale });
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(viewport.width);
+        canvas.height = Math.round(viewport.height);
+        await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+        images.push(canvas.toDataURL("image/jpeg", 0.78));
+      } finally {
+        page.cleanup();
+      }
+    }
+    return { images, pageCount: pdf.numPages, ocrPageCount: count };
+  } finally {
+    await task.destroy();
+  }
+}

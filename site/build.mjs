@@ -24,8 +24,11 @@ if (!existsSync(manifestPath)) {
 }
 
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-if (!Array.isArray(manifest.host_permissions) || !manifest.host_permissions.includes("http://127.0.0.1/*")) {
-  throw new Error("The beta website guide expects the extension built for the local AI backend.");
+const hostPermissions = Array.isArray(manifest.host_permissions) ? manifest.host_permissions : [];
+const usesLocalBackend = hostPermissions.includes("http://127.0.0.1/*");
+const usesHttpsBackend = hostPermissions.some((entry) => entry.startsWith("https://"));
+if (!usesLocalBackend && !usesHttpsBackend) {
+  throw new Error("The extension manifest must declare an HTTP localhost or HTTPS AI backend host permission.");
 }
 
 const outputDir = path.join(siteDir, "dist");
@@ -33,9 +36,15 @@ const downloadsDir = path.join(outputDir, "downloads");
 rmSync(outputDir, { recursive: true, force: true });
 mkdirSync(downloadsDir, { recursive: true });
 
-const html = readFileSync(path.join(siteDir, "index.html"), "utf8")
+let html = readFileSync(path.join(siteDir, "index.html"), "utf8")
   .replaceAll("{{VERSION}}", String(manifest.version))
   .replaceAll("{{CHROME_VERSION}}", String(manifest.minimum_chrome_version));
+if (!usesLocalBackend) {
+  html = html.replace(
+    /<details class="ai-guide">[\s\S]*?<\/details>/,
+    '<p class="helper">This build connects directly to the configured HTTPS HELPEX AI backend. Open <strong>AI settings</strong> in the side panel and connect your OpenRouter account.</p>',
+  );
+}
 writeFileSync(path.join(outputDir, "index.html"), html, "utf8");
 
 for (const asset of ["styles.css", "site.js"]) {
@@ -171,12 +180,14 @@ function writeZip(destinationPath, entries) {
 
 writeZip(path.join(downloadsDir, "helpex-chrome.zip"), collectFiles(extensionDir));
 
-const backendFiles = ["package.json", "package-lock.json", "server.js", ".env.example"].map(
-  (fileName) => ({
-    fullPath: path.join(projectDir, "backend", fileName),
-    archivePath: fileName,
-  }),
-);
-writeZip(path.join(downloadsDir, "helpex-local-ai.zip"), backendFiles);
+if (usesLocalBackend) {
+  const backendFiles = ["package.json", "package-lock.json", "server.js", ".env.example"].map(
+    (fileName) => ({
+      fullPath: path.join(projectDir, "backend", fileName),
+      archivePath: fileName,
+    }),
+  );
+  writeZip(path.join(downloadsDir, "helpex-local-ai.zip"), backendFiles);
+}
 
 console.log(`Beta site is ready at ${outputDir}`);

@@ -34,6 +34,10 @@ export function saveDocument(document) {
   return runTransaction("readwrite", (store) => store.add(document));
 }
 
+export function updateDocument(document) {
+  return runTransaction("readwrite", (store) => store.put(document));
+}
+
 export function deleteDocument(id) {
   return runTransaction("readwrite", (store) => store.delete(id));
 }

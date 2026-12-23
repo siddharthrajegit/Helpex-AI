@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { apiOrigin, connectOAuth, defaultModel, request, runPage, themeCommand } from "./assistant-api.js";
+import { apiOrigin, connectOAuth, defaultModel, request, requestStream, runPage, themeCommand } from "./assistant-api.js";
+import { contrastWarnings, parseMarkdownBlocks, profileValue, routeInstruction } from "./helpers.js";
 import { listDocuments } from "./library.js";
 
 function Title({ title, children }) {
@@ -58,74 +59,220 @@ const taskInputs = {
   chat: "What would you like to ask?",
 };
 
-function routeInstruction(text, hasPage) {
-  if (/^\s*(?:please\s+)?(?:fill|complete|scan|autofill|draft)\b.*\b(?:form|application|fields?|answers?)\b/i.test(text)) return "forms";
-  if (/^\s*(?:please\s+)?(?:make|turn|switch|change|use|apply|customize|set)\b.*\b(?:dark|light|theme|palette|colors?|colours?|contrast|background|sidebar)\b/i.test(text)) return "themes";
-  if (/^\s*(?:please\s+)?summari[sz]e\b/i.test(text)) return "summarize";
-  if (/^\s*(?:please\s+)?explain\b/i.test(text)) return "explain";
-  if (/^\s*(?:please\s+)?translate\b/i.test(text)) return "translate";
-  if (/^\s*(?:please\s+)?(?:extract|list|find)\b/i.test(text)) return "extract";
-  return hasPage ? "ask" : "chat";
+function renderInline(text) {
+  const pattern = /(`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+  return text.split(pattern).map((part, index) => {
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) return <code key={index}>{part.slice(1, -1)}</code>;
+    const link = part.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
+    if (link) return <a key={index} href={link[2]} target="_blank" rel="noopener noreferrer">{link[1]}</a>;
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) return <strong key={index}>{part.slice(2, -2)}</strong>;
+    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) return <em key={index}>{part.slice(1, -1)}</em>;
+    return part;
+  });
 }
 
-export function Assistant({ connection, target, openTool }) {
+function ReplyMarkdown({ text }) {
+  const blocks = parseMarkdownBlocks(text);
+  return <div className="reply-body">
+    {blocks.map((block, index) => {
+      if (block.type === "code") return <pre key={index} className="reply-code"><code>{block.content}</code></pre>;
+      if (block.type === "heading") return <p key={index} className="reply-heading">{renderInline(block.text)}</p>;
+      if (block.type === "blockquote") return <blockquote key={index} className="reply-quote">{renderInline(block.text)}</blockquote>;
+      if (block.type === "table") {
+        return <div key={index} className="reply-table-wrap"><table className="reply-table">
+          <thead><tr>{block.headers.map((cell, ci) => <th key={ci}>{renderInline(cell)}</th>)}</tr></thead>
+          <tbody>{block.rows.map((row, ri) => <tr key={ri}>{row.map((cell, ci) => <td key={ci}>{renderInline(cell)}</td>)}</tr>)}</tbody>
+        </table></div>;
+      }
+      if (block.type === "list") {
+        const Tag = block.ordered ? "ol" : "ul";
+        return <Tag key={index}>
+          {block.items.map((item, li) => (
+            <li key={li} style={item.depth ? { marginLeft: `${item.depth * 14}px` } : undefined}>{renderInline(item.text)}</li>
+          ))}
+        </Tag>;
+      }
+      return <p key={index}>{renderInline(block.text)}</p>;
+    })}
+  </div>;
+}
+
+const chatStorageKey = "chat-history";
+const maxChatPages = 30;
+
+function historyBucket(target, sourceId) {
+  if (sourceId.startsWith("doc:")) return sourceId;
+  if (!target) return "general";
+  try {
+    const parsed = new URL(target.url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return "general";
+  }
+}
+
+async function loadChat(bucket) {
+  const stored = await chrome.storage.local.get(chatStorageKey);
+  return stored[chatStorageKey]?.[bucket]?.messages || [];
+}
+
+async function saveChat(bucket, messages) {
+  const stored = await chrome.storage.local.get(chatStorageKey);
+  const all = { ...(stored[chatStorageKey] || {}) };
+  if (messages.length) all[bucket] = { updatedAt: Date.now(), messages: messages.slice(-24) };
+  else delete all[bucket];
+  const entries = Object.entries(all).sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0)).slice(0, maxChatPages);
+  await chrome.storage.local.set({ [chatStorageKey]: Object.fromEntries(entries) });
+}
+
+export function Assistant({ connection, target, openTool, active }) {
   const cloud = useCloud(connection);
   const { busy, run, notice } = useOperation();
   const [task, setTask] = useState("auto");
+  const [sourceId, setSourceId] = useState("page");
+  const [documents, setDocuments] = useState([]);
   const [prompt, setPrompt] = useState("");
   const [messages, setMessages] = useState([]);
+  const [streamingText, setStreamingText] = useState("");
   const [scope, setScope] = useState("");
   const taskLabel = webTasks.find(([key]) => key === task)[1];
+  const bucket = historyBucket(target, sourceId);
+
+  useEffect(() => {
+    if (!active) return;
+    listDocuments().then((items) => setDocuments(items.sort((a, b) => b.importedAt - a.importedAt))).catch(() => {});
+  }, [active]);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadChat(bucket).then((saved) => {
+      if (!cancelled) setMessages(saved);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [bucket]);
+
+  async function resolvePlan(question, hasDoc) {
+    if (task !== "auto") return [{ tool: task, prompt: question }];
+    const regexParts = question.split(/,?\s+(?:and\s+)?then\s+/i).map((part) => part.trim()).filter(Boolean);
+    if (connection.token && regexParts.length >= 1) {
+      try {
+        const routed = await cloud("route", { prompt: question, hasPage: Boolean(target), hasDocument: hasDoc });
+        if (Array.isArray(routed?.steps) && routed.steps.length) return routed.steps;
+      } catch {
+        // Fall back to deterministic regex routing if AI routing fails or returns unreadable JSON.
+      }
+    }
+    return (regexParts.length ? regexParts : [question]).map((part) => ({
+      tool: routeInstruction(part, Boolean(target) || hasDoc),
+      prompt: part,
+    }));
+  }
 
   function submit(event) {
     event.preventDefault();
     const question = prompt.trim() || taskLabel;
-    const [first, followup] = task === "auto" ? question.split(/,?\s+(?:and\s+)?then\s+/i, 2) : [question];
-    const step = task === "auto" ? routeInstruction(first, Boolean(target)) : task;
-    if (step === "forms" || step === "themes") {
-      if (!target) {
-        run("", () => { throw new Error("Open HELPEX from the webpage you want to work with."); });
+    const selectedDoc = sourceId.startsWith("doc:") ? documents.find((doc) => doc.id === sourceId.slice(4)) : null;
+
+    run("Reading and preparing an answer…", async () => {
+      if (!connection.token) throw new Error("Connect your OpenRouter account in AI settings first.");
+      const steps = await resolvePlan(question, Boolean(selectedDoc));
+      const first = steps[0];
+      if ((first.tool === "forms" || first.tool === "themes") && steps.length === 1) {
+        if (!target) throw new Error("Open HELPEX from the webpage you want to work with.");
+        setPrompt("");
+        openTool(first.tool, question);
         return;
       }
+
+      let currentMessages = messages;
+      let handoffStep = null;
+      for (const step of steps) {
+        if (step.tool === "forms" || step.tool === "themes") {
+          handoffStep = step;
+          continue;
+        }
+        let sourceText;
+        let sourceTitle;
+        if (step.tool !== "chat") {
+          if (selectedDoc) {
+            sourceText = selectedDoc.text.slice(0, 200000);
+            sourceTitle = selectedDoc.name;
+            setScope(selectedDoc.text.length > 200000 ? `Used the first 200,000 characters of ${selectedDoc.name}.` : `Used saved document: ${selectedDoc.name}.`);
+          } else {
+            if (!target) throw new Error("Open HELPEX from a webpage, pick a saved document, or choose General chat.");
+            const page = await runPage(target, "inspect");
+            const useSelection = Boolean(page?.selection && ["explain", "translate", "extract"].includes(step.tool));
+            sourceText = useSelection ? page.selection : page?.text;
+            sourceTitle = page?.title;
+            if (!sourceText) throw new Error("There is no readable text on this page.");
+            setScope(useSelection ? "Used the selected text." : page?.truncated ? "Used the first 200,000 characters of the page." : "");
+          }
+        } else {
+          setScope("");
+        }
+
+        const history = currentMessages
+          .filter((message) => (step.tool === "chat" ? message.task === "chat" : message.task !== "chat"))
+          .slice(-6)
+          .map(({ role, content }) => ({ role, content: content.slice(0, 3000) }));
+
+        setStreamingText("");
+        let result;
+        try {
+          result = await requestStream(
+            "ai/web/stream",
+            { task: step.tool, text: sourceText, title: sourceTitle, prompt: step.prompt, history, model: connection.model },
+            connection.token,
+            (partial) => setStreamingText(partial),
+          );
+        } finally {
+          setStreamingText("");
+        }
+        currentMessages = [...currentMessages, { role: "user", content: step.prompt, task: step.tool }, { role: "assistant", content: result.text, task: step.tool }].slice(-24);
+        setMessages(currentMessages);
+        await saveChat(bucket, currentMessages).catch(() => {});
+      }
       setPrompt("");
-      openTool(step, question);
-      return;
-    }
-    run("Reading and preparing an answer…", async () => {
-      if (step !== "chat" && !target) throw new Error("Open HELPEX from the webpage you want to analyze.");
-      const page = step !== "chat" && await runPage(target, "inspect");
-      const useSelection = Boolean(page?.selection && ["explain", "translate", "extract"].includes(step));
-      const text = useSelection ? page.selection : page?.text;
-      if (page && !text) throw new Error("There is no readable text on this page.");
-      const history = messages.filter((message) => message.task === step).slice(-6).map(({ role, content }) => ({ role, content: content.slice(0, 3000) }));
-      setScope(useSelection ? "Used the selected text." : page?.truncated ? "Used the first 50,000 characters of the page." : "");
-      const result = await cloud("web", { task: step, text, title: page?.title, prompt: first, history });
-      setMessages((old) => [...old, { role: "user", content: first, task: step }, { role: "assistant", content: result.text, task: step }].slice(-24));
-      setPrompt("");
-      const next = followup && routeInstruction(followup, Boolean(target));
-      if (next === "forms" || next === "themes") {
-        openTool(next, followup);
-        return "First step complete. Return here to read the answer.";
+      if (handoffStep && target) {
+        openTool(handoffStep.tool, handoffStep.prompt);
+        return "Completed AI step(s). Return here to read the full response.";
       }
     });
   }
 
+  function clearChat() {
+    setMessages([]);
+    setScope("");
+    saveChat(bucket, []).catch(() => {});
+  }
+
   return <section>
-    <Title title="Web assistant">Read, summarize, and ask questions about the page you’re on.</Title>
+    <Title title="Web assistant">Read, summarize, and ask questions about the page or a saved document.</Title>
     <PageContext target={target} />
     <div className="tool-card">
       <div className="task-buttons" role="group" aria-label="Web actions">
         {webTasks.map(([id, label]) => <button className="button task" aria-pressed={id === task} key={id} onClick={() => { setTask(id); setPrompt(""); }} disabled={Boolean(busy)}>{label}</button>)}
       </div>
-      {messages.length > 0 && <div className="conversation" aria-label="Conversation" aria-live="polite">
+      <label className="source-select">Source
+        <select value={sourceId} onChange={(event) => setSourceId(event.target.value)} disabled={Boolean(busy) || task === "chat"}>
+          <option value="page">Current webpage</option>
+          {documents.map((doc) => <option key={doc.id} value={`doc:${doc.id}`}>Document: {doc.name}</option>)}
+        </select>
+      </label>
+      {(messages.length > 0 || streamingText) && <div className="conversation" aria-label="Conversation" aria-live="polite">
         {messages.map((message, index) => <article key={index} className={message.role === "user" ? "user-message" : "reply"}>
-          <strong>{message.role === "user" ? "You" : "HELPEX"}</strong><p>{message.content}</p>
+          <strong>{message.role === "user" ? "You" : "HELPEX"}</strong>
+          {message.role === "user" ? <p>{message.content}</p> : <ReplyMarkdown text={message.content} />}
         </article>)}
+        {streamingText && <article className="reply"><strong>HELPEX</strong><ReplyMarkdown text={streamingText} /></article>}
       </div>}
       <form onSubmit={submit} className="stack">
         {task !== "summarize" && <label>{taskInputs[task]}<input maxLength={1000} value={prompt} onChange={(event) => setPrompt(event.target.value)} required={task !== "explain"} /></label>}
-        {task !== "chat" && <p className="helper">HELPEX sends readable page text to OpenRouter when you run this action. Select a passage on the site to explain or translate just that part.</p>}
-        <div><button type="submit" className="button command" disabled={Boolean(busy)}>{task === "auto" ? "Run request" : taskLabel}</button></div>
+        {task !== "chat" && <p className="helper">HELPEX sends readable page or document text to OpenRouter when you run this action. Select a passage on the site to explain or translate just that part.</p>}
+        <div className="inline-actions">
+          <button type="submit" className="button command" disabled={Boolean(busy)}>{task === "auto" ? "Run request" : taskLabel}</button>
+          {messages.length > 0 && <button type="button" className="button quiet" disabled={Boolean(busy)} onClick={clearChat}>Clear chat</button>}
+        </div>
       </form>
       {busy && <p className="status" role="status">{busy}</p>}
       {scope && <p className="helper scope">{scope}</p>}
@@ -136,45 +283,103 @@ export function Assistant({ connection, target, openTool }) {
 
 const profileFields = [
   ["name", "Full name"], ["email", "Email"], ["phone", "Phone"], ["location", "City or location"],
+  ["state", "State or province"], ["zip", "ZIP or postal code"], ["country", "Country"],
   ["website", "Portfolio or website"], ["linkedin", "LinkedIn"], ["github", "GitHub"],
+  ["university", "University"], ["degree", "Degree"], ["company", "Current company"],
+  ["role", "Current role"], ["yearsExperience", "Years of experience"],
   ["education", "Education"], ["skills", "Skills"], ["experience", "Experience"], ["projects", "Projects"],
 ];
+const longProfileStart = 15;
+const profilesKey = "resume-profiles";
 
-function profileValue(profile, field) {
-  const parts = (profile.name || "").trim().split(/\s+/);
-  if (field === "firstName") return parts[0] || "";
-  if (field === "lastName") return parts.length > 1 ? parts.at(-1) : "";
-  return profile[field] || "";
+async function loadProfiles() {
+  const stored = await chrome.storage.local.get([profilesKey, "resume-profile"]);
+  if (stored[profilesKey]?.profiles?.length) return stored[profilesKey];
+  const initial = { id: "default", name: "Default profile", data: stored["resume-profile"] || {} };
+  return { activeId: initial.id, profiles: [initial] };
 }
 
 export function ProfileForms({ connection, target, handoff }) {
   const cloud = useCloud(connection);
   const { busy, run, notice } = useOperation();
-  const [profile, setProfile] = useState({});
+  const [store, setStore] = useState({ activeId: "default", profiles: [{ id: "default", name: "Default profile", data: {} }] });
+  const [newProfileName, setNewProfileName] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [documents, setDocuments] = useState([]);
   const [docId, setDocId] = useState("");
   const [scan, setScan] = useState(null);
   const [answers, setAnswers] = useState([]);
+  const [includeFilled, setIncludeFilled] = useState(false);
   const [share, setShare] = useState(false);
   const [dirty, setDirty] = useState(false);
 
+  const activeProfile = store.profiles.find((item) => item.id === store.activeId) || store.profiles[0];
+  const profile = activeProfile.data;
+
+  function setProfile(nextData) {
+    setStore((current) => ({
+      ...current,
+      profiles: current.profiles.map((item) => item.id === activeProfile.id ? { ...item, data: typeof nextData === "function" ? nextData(item.data) : nextData } : item),
+    }));
+  }
+
   useEffect(() => {
-    run("Loading local profile…", async () => {
-      const [stored, items] = await Promise.all([chrome.storage.local.get("resume-profile"), listDocuments()]);
-      setProfile(stored["resume-profile"] || {});
+    run("Loading local profiles…", async () => {
+      const [loadedStore, items] = await Promise.all([loadProfiles(), listDocuments()]);
+      setStore(loadedStore);
+      const current = loadedStore.profiles.find((item) => item.id === loadedStore.activeId) || loadedStore.profiles[0];
       setDocuments(items.sort((a, b) => b.importedAt - a.importedAt));
       setDocId(items[0]?.id || "");
       setLoaded(true);
-      if (handoff && target) return loadFields(stored["resume-profile"] || {});
+      if (handoff && target) return loadFields(current.data, false);
     });
   }, []);
 
+  async function persistStore(nextStore) {
+    await chrome.storage.local.set({ [profilesKey]: nextStore });
+    setStore(nextStore);
+  }
+
+  function createProfile() {
+    const name = newProfileName.trim();
+    if (!name) return;
+    run("Creating profile…", async () => {
+      const next = { id: crypto.randomUUID(), name, data: {} };
+      await persistStore({ activeId: next.id, profiles: [...store.profiles, next] });
+      setNewProfileName("");
+      setDirty(false);
+      return `Switched to “${name}”.`;
+    });
+  }
+
+  function renameActiveProfile() {
+    const name = window.prompt("Rename this profile:", activeProfile.name)?.trim();
+    if (!name || name === activeProfile.name) return;
+    run("Renaming profile…", async () => {
+      await persistStore({
+        ...store,
+        profiles: store.profiles.map((item) => item.id === activeProfile.id ? { ...item, name } : item),
+      });
+      return "Profile renamed.";
+    });
+  }
+
+  function deleteActiveProfile() {
+    if (store.profiles.length <= 1) return;
+    if (!window.confirm(`Delete profile “${activeProfile.name}”?`)) return;
+    run("Deleting profile…", async () => {
+      const remaining = store.profiles.filter((item) => item.id !== activeProfile.id);
+      await persistStore({ activeId: remaining[0].id, profiles: remaining });
+      setDirty(false);
+      return "Profile deleted.";
+    });
+  }
+
   function extractProfile() {
-    run("Reading the saved résumé with AI…", async () => {
+    run("Reading the saved document with AI…", async () => {
       const document = documents.find(({ id }) => id === docId);
-      if (!document) throw new Error("Import and choose a résumé PDF first.");
-      if (document.text.length > 50000) throw new Error("The saved résumé exceeds the 50,000-character limit for AI extraction.");
+      if (!document) throw new Error("Import and choose a résumé in Documents first.");
+      if (document.text.length > 200000) throw new Error("The saved document exceeds the 200,000-character limit for AI extraction.");
       const result = await cloud("profile", { text: document.text });
       setProfile((current) => ({ ...current, ...Object.fromEntries(Object.entries(result.profile).filter(([, value]) => value.trim())) }));
       setDirty(true);
@@ -185,38 +390,48 @@ export function ProfileForms({ connection, target, handoff }) {
   function saveProfile(event) {
     event.preventDefault();
     run("Saving your profile…", async () => {
-      await chrome.storage.local.set({ "resume-profile": profile });
+      await persistStore(store);
       setDirty(false);
       return "Profile saved in this Chrome profile.";
     });
   }
 
-  async function loadFields(currentProfile) {
-    const next = await runPage(target, "scan");
+  async function loadFields(currentProfile, overwrite = includeFilled) {
+    const next = await runPage(target, "scan", { includeFilled: overwrite });
     setScan(next);
     setAnswers(next.fields.map((field) => ({
       ...field, value: profileValue(currentProfile, field.kind).slice(0, field.maxLength), approved: false, source: field.kind === "draft" ? "Open-ended" : "Profile",
     })));
-    return next.fields.length ? "Review and select the fields you want to fill." : "No supported empty fields were found on this page.";
+    const notes = [];
+    if (!next.fields.length) notes.push("No supported fields were found on this page.");
+    else if (next.truncated) notes.push("Showing the first 150 supported fields.");
+    else notes.push("Review and select the fields you want to fill.");
+    if (next.iframeCount > 0) notes.push(`${next.iframeCount} embedded iframe(s) couldn't be scanned due to browser security.`);
+    return notes.join(" ");
   }
 
   function scanPage() {
-    run("Looking for supported form fields…", () => loadFields(profile));
+    run("Looking for supported form fields…", () => loadFields(profile, includeFilled));
   }
 
   function draftAnswers() {
     run("Drafting answers…", async () => {
-      const fields = answers.filter((answer) => answer.kind === "draft" && !answer.value.trim()).slice(0, 12);
-      if (!fields.length) throw new Error("There are no blank open-ended fields to draft.");
+      const blank = answers.filter((answer) => answer.kind === "draft" && !answer.value.trim());
+      if (!blank.length) throw new Error("There are no blank open-ended fields to draft.");
       const page = await runPage(target, "inspect");
-      const limitedProfile = Object.fromEntries(profileFields.slice(7).map(([key]) => [key, profile[key] || ""]));
+      const limitedProfile = Object.fromEntries(profileFields.slice(longProfileStart).map(([key]) => [key, profile[key] || ""]));
       if (!Object.values(limitedProfile).some((value) => value.trim())) throw new Error("Add skills, education, experience, or projects to your profile first.");
-      const result = await cloud("forms", { text: page.text || page.title || "Form", profile: limitedProfile, fields });
-      const values = new Map(result.answers.map(({ id, value }) => [id, value]));
+      const values = new Map();
+      const batchSize = 12;
+      for (let i = 0; i < blank.length; i += batchSize) {
+        const batch = blank.slice(i, i + batchSize).map(({ id, label }) => ({ id, label }));
+        const result = await cloud("forms", { text: (page.text || page.title || "Form").slice(0, 50000), profile: limitedProfile, fields: batch });
+        for (const { id, value } of result.answers) values.set(id, value);
+      }
       setAnswers((current) => current.map((answer) => values.has(answer.id) ? {
         ...answer, value: values.get(answer.id).slice(0, answer.maxLength), source: "AI draft", approved: false, result: undefined,
       } : answer));
-      return values.size ? "AI drafts are ready for review." : "The model didn’t find enough information to draft an answer.";
+      return values.size ? `Drafted ${values.size} of ${blank.length} open-ended field(s) for review.` : "The model didn’t find enough information to draft an answer.";
     });
   }
 
@@ -238,25 +453,41 @@ export function ProfileForms({ connection, target, handoff }) {
   }
 
   return <section>
-    <Title title="Form fill">Use your saved profile and review every answer before it goes on the page.</Title>
+    <Title title="Form fill">Use saved profiles and review every answer before it goes on the page.</Title>
     <PageContext target={target} />
     <div className="tool-grid">
       <div className="tool-card">
-        <h2>Your profile</h2>
-        <p className="helper">Saved in this Chrome profile. You can enter it yourself or extract it from an imported PDF.</p>
+        <h2>Your profiles</h2>
         <div className="stack profile-import">
+          <label>Active profile
+            <select value={activeProfile.id} onChange={(event) => {
+              const next = { ...store, activeId: event.target.value };
+              persistStore(next).catch(() => {});
+              setDirty(false);
+            }} disabled={Boolean(busy)}>
+              {store.profiles.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </label>
+          <div className="inline-actions">
+            <button type="button" className="button task" disabled={!loaded || Boolean(busy)} onClick={renameActiveProfile}>Rename</button>
+            {store.profiles.length > 1 && <button type="button" className="button quiet" disabled={Boolean(busy)} onClick={deleteActiveProfile}>Delete</button>}
+          </div>
+          <div className="inline-actions">
+            <input placeholder="New profile name (e.g. Frontend)" value={newProfileName} maxLength={60} onChange={(event) => setNewProfileName(event.target.value)} aria-label="New profile name" />
+            <button type="button" className="button secondary" disabled={!newProfileName.trim() || Boolean(busy)} onClick={createProfile}>Add</button>
+          </div>
           <label>Saved résumé<select value={docId} onChange={(event) => setDocId(event.target.value)} disabled={Boolean(busy)}>
-            {documents.length === 0 && <option value="">Import a PDF in Documents</option>}
+            {documents.length === 0 && <option value="">Import a file in Documents</option>}
             {documents.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
           </select></label>
           <button className="button secondary" disabled={!docId || Boolean(busy)} onClick={() => {
-            if (window.confirm("Send this résumé’s extracted text to OpenRouter to build your profile?")) extractProfile();
+            if (window.confirm("Send this document’s extracted text to OpenRouter to build your profile?")) extractProfile();
           }}>Extract profile with AI</button>
         </div>
         <form className="stack" onSubmit={saveProfile}>
           <div className="profile-fields">
             {profileFields.map(([key, label], index) => <label key={key}>{label}
-              {index >= 7 ? <textarea rows={2} maxLength={4000} value={profile[key] || ""} onChange={(event) => {
+              {index >= longProfileStart ? <textarea rows={2} maxLength={4000} value={profile[key] || ""} onChange={(event) => {
                 setProfile({ ...profile, [key]: event.target.value }); setDirty(true);
               }} /> : <input maxLength={1000} value={profile[key] || ""} onChange={(event) => {
                 setProfile({ ...profile, [key]: event.target.value }); setDirty(true);
@@ -268,7 +499,8 @@ export function ProfileForms({ connection, target, handoff }) {
       </div>
       <div className="tool-card">
         <h2>Review fields</h2>
-        <p className="helper">HELPEX skips sensitive and already-filled fields. You submit the form yourself.</p>
+        <p className="helper">HELPEX skips sensitive fields. You submit the form yourself.</p>
+        <label className="check-line overwrite-toggle"><input type="checkbox" checked={includeFilled} onChange={(event) => setIncludeFilled(event.target.checked)} />Include already-filled fields</label>
         <div className="inline-actions">
           <button className="button command" disabled={!target || Boolean(busy)} onClick={scanPage}>Scan form</button>
           {scan && <button className="button secondary" disabled={!answers.some(({ value, result }) => value.trim() && !result) || Boolean(busy)} onClick={() =>
@@ -281,7 +513,7 @@ export function ProfileForms({ connection, target, handoff }) {
               onChange={(event) => editAnswer(answer.id, { approved: event.target.checked })} />{answer.label}</label>
             <textarea aria-label={`Proposed answer for ${answer.label}`} value={answer.value} rows={answer.kind === "draft" ? 3 : 1}
               maxLength={answer.maxLength} disabled={Boolean(busy)} onChange={(event) => editAnswer(answer.id, { value: event.target.value, approved: false, result: undefined })} />
-            <span className="helper">{answer.result || answer.source}</span>
+            <span className="helper">{answer.result || `${answer.source}${answer.inputType ? ` · ${answer.inputType}` : ""}`}</span>
           </div>)}
         </div>}
         {answers.some((answer) => answer.kind === "draft" && !answer.value.trim()) && <div className="stack draft-actions">
@@ -337,8 +569,15 @@ export function SiteThemes({ connection, target, handoff }) {
       const result = await cloud("themes", { instruction, current, page: new URL(target.url).hostname });
       setPreview(result.theme);
       setInstruction("");
-      return "Review the palette, then apply it to the page.";
+      return result.contrastWarnings?.length
+        ? "Palette generated with low-contrast warnings. Tweak colors below before applying."
+        : "Review the palette, then apply it to the page.";
     });
+  }
+
+  function tweakColor(key, value) {
+    const base = preview || state.active || presets.Light;
+    setPreview({ ...base, [key]: value });
   }
 
   function apply() {
@@ -378,6 +617,9 @@ export function SiteThemes({ connection, target, handoff }) {
     });
   }
 
+  const shownPalette = preview || state.active;
+  const warnings = contrastWarnings(shownPalette);
+
   return <section>
     <Title title="Site themes">Change a website’s colors, and decide whether to keep them for your next visit.</Title>
     <PageContext target={target} />
@@ -391,14 +633,17 @@ export function SiteThemes({ connection, target, handoff }) {
           <label>Describe the colors you want<input placeholder="Use a warmer background and blue links" maxLength={1000} value={instruction} onChange={(event) => setInstruction(event.target.value)} required /></label>
           <div><button className="button secondary" disabled={!target || Boolean(busy) || !instruction.trim()}>Generate with AI</button></div>
         </form>
-        {(preview || state.active) && <div className="palette">
-          <h3>{preview ? "Preview" : "Applied palette"}</h3>
+        {shownPalette && <div className="palette">
+          <h3>{preview ? "Preview (click a swatch to tweak)" : "Applied palette (click a swatch to tweak)"}</h3>
           <div className="swatches">
-            {Object.entries(preview || state.active).map(([name, hex]) => <div key={name}>
-              <span className="swatch" style={{ backgroundColor: hex }} aria-hidden="true" />
+            {Object.entries(shownPalette).map(([name, hex]) => <label key={name} className="swatch-picker">
+              <input type="color" value={hex} aria-label={`Pick ${name} color`} onChange={(event) => tweakColor(name, event.target.value)} disabled={Boolean(busy)} />
               <strong>{name}</strong><span>{hex}</span>
-            </div>)}
+            </label>)}
           </div>
+          {warnings.length > 0 && (
+            <p className="status error" role="alert">Low contrast detected: {warnings.join(", ")}. Adjust colors for readability.</p>
+          )}
         </div>}
         <label className="check-line remember"><input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} disabled={!target || Boolean(busy)} />Remember this theme on this site</label>
         <div className="inline-actions">
@@ -424,6 +669,8 @@ export function AiSettings({ connection, save, ready }) {
   const { busy, run, notice } = useOperation();
   const [key, setKey] = useState("");
   const [model, setModel] = useState(connection.model);
+  const [models, setModels] = useState([]);
+  const [filter, setFilter] = useState("");
   useEffect(() => setModel(connection.model), [connection.model]);
 
   function connect(method) {
@@ -432,6 +679,15 @@ export function AiSettings({ connection, save, ready }) {
       await save({ ...connection, token: result.token });
       setKey("");
       return "Your OpenRouter account is connected.";
+    });
+  }
+
+  function loadModels() {
+    run("Loading OpenRouter models…", async () => {
+      if (!connection.token) throw new Error("Connect your OpenRouter account first.");
+      const result = await request("ai/models", { model: connection.model }, connection.token);
+      setModels(result.models || []);
+      return `Loaded ${result.models?.length || 0} models.`;
     });
   }
 
@@ -445,6 +701,11 @@ export function AiSettings({ connection, save, ready }) {
       return "Model saved.";
     });
   }
+
+  const visibleModels = models.filter((item) => {
+    const q = filter.trim().toLowerCase();
+    return !q || item.id.toLowerCase().includes(q) || item.name.toLowerCase().includes(q);
+  }).slice(0, 150);
 
   return <section>
     <Title title="AI settings">Connect your OpenRouter account to use your own quota and credits.</Title>
@@ -471,11 +732,25 @@ export function AiSettings({ connection, save, ready }) {
       </div>
       <div className="tool-card stack">
         <h2>Model</h2>
-        <p className="helper">The default uses OpenRouter’s free router. Résumé extraction and form drafts require providers that support zero data retention, which can limit available models.</p>
+        <p className="helper">The default uses OpenRouter’s free router. Résumé extraction, OCR, and form drafts require providers that support zero data retention, which can limit available models.</p>
+        <div className="inline-actions">
+          <button type="button" className="button secondary" disabled={!connection.token || Boolean(busy)} onClick={loadModels}>Browse models</button>
+          <button type="button" className="button task" onClick={() => setModel(defaultModel)}>Use free router</button>
+        </div>
+        {models.length > 0 && <div className="stack">
+          <input type="search" placeholder="Filter models (e.g. free, vision, llama)" value={filter} onChange={(event) => setFilter(event.target.value)} aria-label="Filter models" />
+          <select value={visibleModels.some((item) => item.id === model) ? model : ""} onChange={(event) => { if (event.target.value) setModel(event.target.value); }} aria-label="Choose an OpenRouter model">
+            <option value="">Select from {visibleModels.length} matching models…</option>
+            {visibleModels.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.name} ({item.free ? "Free" : "Paid"}{item.supportsVision ? " · Vision" : ""}{item.contextLength ? ` · ${Math.round(item.contextLength / 1000)}k` : ""})
+              </option>
+            ))}
+          </select>
+        </div>}
         <form className="stack" onSubmit={saveModel}>
           <label>OpenRouter model ID<input value={model} required maxLength={120} onChange={(event) => setModel(event.target.value)} /></label>
-          <div className="inline-actions"><button className="button command" disabled={!ready || model.trim() === connection.model || Boolean(busy)}>Save model</button>
-            <button type="button" className="button task" onClick={() => setModel(defaultModel)}>Use free router</button></div>
+          <div className="inline-actions"><button className="button command" disabled={!ready || model.trim() === connection.model || Boolean(busy)}>Save model</button></div>
         </form>
         <p className="helper">HELPEX API · {apiOrigin}</p>
       </div>

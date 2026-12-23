@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { deleteDocument, listDocuments, saveDocument } from "./library.js";
+import { deleteDocument, listDocuments, saveDocument, updateDocument } from "./library.js";
+import { extractDocument } from "./documents.js";
 import { Assistant, ProfileForms, SiteThemes, AiSettings } from "./tools.jsx";
-import { defaultModel, getTarget } from "./assistant-api.js";
+import { defaultModel, getTarget, request } from "./assistant-api.js";
 import "./styles.css";
 
 const dateFormat = new Intl.DateTimeFormat(undefined, {
@@ -19,11 +20,16 @@ function DocumentIcon() {
   return <span className="document-icon" aria-hidden="true"><span /></span>;
 }
 
-function DocumentLibrary() {
+function DocumentLibrary({ connection }) {
   const fileInput = useRef(null);
   const busy = useRef(false);
   const [documents, setDocuments] = useState([]);
   const [selected, setSelected] = useState(null);
+  const [query, setQuery] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [draftName, setDraftName] = useState("");
+  const [draftText, setDraftText] = useState("");
+  const [pendingOcr, setPendingOcr] = useState(null);
   const [loading, setLoading] = useState(true);
   const [progress, setProgress] = useState("");
   const [notice, setNotice] = useState(null);
@@ -39,6 +45,12 @@ function DocumentLibrary() {
       .finally(() => setLoading(false));
   }, []);
 
+  useEffect(() => {
+    setEditing(false);
+    setDraftName(selected?.name || "");
+    setDraftText(selected?.text || "");
+  }, [selected?.id]);
+
   async function importDocument(event) {
     const file = event.currentTarget.files[0];
     event.currentTarget.value = "";
@@ -46,20 +58,25 @@ function DocumentLibrary() {
 
     busy.current = true;
     setNotice(null);
-    setProgress("Reading PDF…");
+    setPendingOcr(null);
+    setProgress("Reading document…");
     try {
-      const { extractPdf } = await import("./pdf.js");
-      const { text, pageCount } = await extractPdf(file, (page, total) => {
-        setProgress(`Reading page ${page} of ${total}…`);
+      const { text, pageCount, kind } = await extractDocument(file, (page, total) => {
+        setProgress(total > 1 ? `Reading page ${page} of ${total}…` : "Reading document…");
       });
       if (!text) {
-        throw new Error("This PDF has no selectable text. Choose a text-based PDF.");
+        if (kind === "pdf") {
+          setPendingOcr(file);
+          throw new Error("This PDF has no selectable text. Use OCR with a vision model below, or choose a text-based file.");
+        }
+        throw new Error("This file contains no readable text.");
       }
       const document = {
         id: crypto.randomUUID(),
         name: file.name,
         importedAt: Date.now(),
         pageCount,
+        kind,
         text,
       };
       setSelected(document);
@@ -72,6 +89,72 @@ function DocumentLibrary() {
       }
     } catch (error) {
       setNotice({ error: true, text: error.message });
+    } finally {
+      busy.current = false;
+      setProgress("");
+    }
+  }
+
+  async function runOcr() {
+    if (!pendingOcr || busy.current) return;
+    if (!connection.token) {
+      setNotice({ error: true, text: "Connect OpenRouter in AI settings and pick a vision-capable model first." });
+      return;
+    }
+    if (!window.confirm(`Render up to 5 pages of “${pendingOcr.name}” and send them to OpenRouter for OCR?`)) return;
+    busy.current = true;
+    setNotice(null);
+    setProgress("Rendering pages for OCR…");
+    try {
+      const { renderPdfImages } = await import("./pdf.js");
+      const { images, pageCount, ocrPageCount } = await renderPdfImages(pendingOcr, 5);
+      setProgress(`Transcribing ${ocrPageCount} page(s) with AI…`);
+      const result = await request("ai/ocr", { images, model: connection.model }, connection.token);
+      if (!result.text.trim()) throw new Error("OCR returned no readable text.");
+      const doc = {
+        id: crypto.randomUUID(),
+        name: pendingOcr.name,
+        importedAt: Date.now(),
+        pageCount,
+        kind: "pdf-ocr",
+        text: result.text.trim(),
+      };
+      await saveDocument(doc);
+      setDocuments((items) => [doc, ...items]);
+      setSelected(doc);
+      setPendingOcr(null);
+      setNotice({
+        text: pageCount > ocrPageCount
+          ? `OCR saved the first ${ocrPageCount} of ${pageCount} pages.`
+          : "OCR text saved on this device.",
+      });
+    } catch (error) {
+      setNotice({ error: true, text: error.message });
+    } finally {
+      busy.current = false;
+      setProgress("");
+    }
+  }
+
+  async function saveEdits() {
+    if (!selected || busy.current) return;
+    const name = draftName.trim();
+    const text = draftText.trim();
+    if (!name || !text) {
+      setNotice({ error: true, text: "Document name and text cannot be empty." });
+      return;
+    }
+    busy.current = true;
+    setProgress("Saving changes…");
+    try {
+      const updated = { ...selected, name, text };
+      await updateDocument(updated);
+      setDocuments((items) => items.map((doc) => doc.id === updated.id ? updated : doc));
+      setSelected(updated);
+      setEditing(false);
+      setNotice({ text: "Changes saved on this device." });
+    } catch {
+      setNotice({ error: true, text: "Couldn’t save changes. Try again." });
     } finally {
       busy.current = false;
       setProgress("");
@@ -107,12 +190,16 @@ function DocumentLibrary() {
 
   const working = loading || Boolean(progress);
   const isSaved = selected && documents.some((document) => document.id === selected.id);
+  const filtered = documents.filter((doc) => {
+    const q = query.trim().toLowerCase();
+    return !q || doc.name.toLowerCase().includes(q) || doc.text.toLowerCase().includes(q);
+  });
 
   return (
     <section>
         <header className="intro">
-          <h1>PDF text extractor</h1>
-          <p>Turn a PDF into text you can copy and reuse.</p>
+          <h1>Documents</h1>
+          <p>Import PDF, DOCX, TXT, or Markdown files to reuse in Web assistant and Form fill.</p>
         </header>
         <div className="panels">
           <aside className="library" aria-labelledby="library-title">
@@ -120,14 +207,22 @@ function DocumentLibrary() {
               <h2 id="library-title">Saved documents</h2>
               <span className="count">{documents.length}</span>
             </div>
-            <input ref={fileInput} type="file" accept=".pdf,application/pdf" hidden onChange={importDocument} />
+            <input ref={fileInput} type="file" accept=".pdf,.docx,.txt,.md,application/pdf,text/plain,text/markdown" hidden onChange={importDocument} />
             <button className="button primary" disabled={working} onClick={() => fileInput.current.click()}>
-              <span aria-hidden="true">＋</span> Choose PDF
+              <span aria-hidden="true">＋</span> Import file
             </button>
-            <p className="file-hint">PDF files up to 10 MB</p>
-            {documents.length > 0 ? (
+            {pendingOcr && (
+              <button className="button secondary ocr-button" disabled={working} onClick={runOcr}>
+                Run OCR with AI
+              </button>
+            )}
+            <p className="file-hint">PDF, DOCX, TXT, or MD up to 10 MB</p>
+            {documents.length > 0 && (
+              <input className="doc-search" type="search" placeholder="Search saved documents…" value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Search saved documents" />
+            )}
+            {filtered.length > 0 ? (
               <ul className="document-list">
-                {documents.map((document) => (
+                {filtered.map((document) => (
                   <li key={document.id}>
                     <button
                       className="document-row"
@@ -145,7 +240,7 @@ function DocumentLibrary() {
                 ))}
               </ul>
             ) : (
-              <p className="empty-library">{loading ? "Loading documents…" : "No saved documents yet."}</p>
+              <p className="empty-library">{loading ? "Loading documents…" : documents.length ? "No matching documents." : "No saved documents yet."}</p>
             )}
           </aside>
           <section className="preview" aria-labelledby="preview-title" aria-busy={Boolean(progress)}>
@@ -156,18 +251,28 @@ function DocumentLibrary() {
               </div>
               {selected && (
                 <div className="actions">
+                  {isSaved && !editing && <button className="button secondary" disabled={working} onClick={() => setEditing(true)}>Edit</button>}
                   {isSaved && <button className="button quiet" disabled={working} onClick={removeDocument}>Delete</button>}
-                  <button className="button secondary" disabled={working} onClick={copyText}>Copy text</button>
+                  {!editing && <button className="button secondary" disabled={working} onClick={copyText}>Copy text</button>}
                 </div>
               )}
             </header>
-            {selected ? (
-              <pre className="extracted" tabIndex={0} aria-label="Extracted document text">{selected.text}</pre>
+            {selected ? (editing ? (
+              <div className="doc-editor stack">
+                <label>Name<input value={draftName} maxLength={200} onChange={(event) => setDraftName(event.target.value)} /></label>
+                <label>Text<textarea rows={14} value={draftText} onChange={(event) => setDraftText(event.target.value)} /></label>
+                <div className="inline-actions">
+                  <button className="button command" disabled={working} onClick={saveEdits}>Save changes</button>
+                  <button className="button quiet" disabled={working} onClick={() => { setEditing(false); setDraftName(selected.name); setDraftText(selected.text); }}>Cancel</button>
+                </div>
+              </div>
             ) : (
+              <pre className="extracted" tabIndex={0} aria-label="Extracted document text">{selected.text}</pre>
+            )) : (
               <div className="empty-preview">
                 <span className="empty-icon"><DocumentIcon /></span>
                 <h3>Your text will appear here</h3>
-                <p>Choose a PDF with selectable text to get started.</p>
+                <p>Import a PDF, DOCX, TXT, or Markdown file to get started.</p>
               </div>
             )}
           </section>
@@ -257,8 +362,8 @@ function App() {
         {tools.map(([id, name]) => <button key={id} aria-current={active === id ? "page" : undefined} onClick={() => openTool(id)}>{name}</button>)}
       </nav>
       <main className="content assistant-content">
-        {active === "documents" && <DocumentLibrary />}
-        <div hidden={active !== "web"}><Assistant key={pageKey} connection={connection} target={target} openTool={openTool} /></div>
+        {active === "documents" && <DocumentLibrary connection={connection} />}
+        <div hidden={active !== "web"}><Assistant key={pageKey} connection={connection} target={target} openTool={openTool} active={active === "web"} /></div>
         {active === "forms" && <ProfileForms key={pageKey} connection={connection} target={target} handoff={pageInstruction} />}
         {active === "themes" && <SiteThemes key={pageKey} connection={connection} target={target} handoff={pageInstruction} />}
         {active === "settings" && <AiSettings connection={connection} save={saveConnection} ready={ready} />}
